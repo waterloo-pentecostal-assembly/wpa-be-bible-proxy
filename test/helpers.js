@@ -1,3 +1,6 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config/config.js';
 
@@ -63,7 +66,12 @@ export const BIBLE = 'de4e12af7f28f599-02';
 export async function makeApp(env = {}, deps = {}) {
   const upstream = new FakeUpstream();
   const clock = new Clock();
-  const config = loadConfig({ API_BIBLE_KEYS: 'key-primary-1234,key-secondary-5678', LOG_LEVEL: 'silent', ...env });
+  const config = loadConfig({
+    API_BIBLE_KEYS: 'key-primary-1234,key-secondary-5678',
+    LOG_LEVEL: 'silent',
+    AUDIO_CACHE_DIR: mkdtempSync(join(tmpdir(), 'bible-proxy-audio-test-')),
+    ...env,
+  });
   const verifier = new FakeVerifier();
   const app = await buildApp({ config, verifier, fetch: upstream.fetch, now: clock.now, logger: false, ...deps });
   const get = (url, token = 'user:alice', headers = {}) =>

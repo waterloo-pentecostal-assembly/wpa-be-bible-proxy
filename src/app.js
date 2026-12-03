@@ -2,13 +2,16 @@ import compress from '@fastify/compress';
 import cors from '@fastify/cors';
 import { STATUS_CODES } from 'node:http';
 import Fastify from 'fastify';
+import { AudioCache, AudioSourceError, audioKey, NoAudioError } from './audio/audioCache.js';
+import { parseRange } from './audio/range.js';
+import { FsAudioStore } from './audio/stores.js';
 import { debugUi } from './debugUi.js';
 import { errorBody, principal, requireAdmin, requireFirebaseUser } from './auth.js';
 import { MemoryStore } from './cache/memory.js';
 import { RedisStore } from './cache/redis.js';
 import { TieredStore } from './cache/tiered.js';
 import { KeyPool } from './keyPool.js';
-import { BibleProxy } from './proxy.js';
+import { BibleProxy, cacheKey, etagOf } from './proxy.js';
 import { MemoryRateLimiter, RedisRateLimiter } from './rateLimit.js';
 import { buildUpstreamPath, ID_PATTERN, normalizeQuery, RequestValidationError, ROUTES } from './routes.js';
 import { ApiBibleClient } from './upstream.js';
@@ -63,14 +66,51 @@ export async function buildApp(deps) {
     now,
   });
 
-  app.addHook('onClose', async () => cache.close());
+  // --- Audio file cache (see audio/audioCache.js) ----------------------------
+  const audio = createAudioCache();
+  const audioChapterRoute = ROUTES.find((r) => r.audioChapter);
+  let sweepTimer;
+  if (audio?.store.scheduleSweep) {
+    // fs: enforce the 29-day ceiling and the size cap even when nothing is being written.
+    audio.store.scheduleSweep();
+    sweepTimer = setInterval(() => audio.store.scheduleSweep(), 3600_000).unref();
+  }
+  if (audio && !config.audio.urlSecret) {
+    app.log.warn('AUDIO_URL_SECRET is not set: signed audio links stop working on restart and are not valid on other instances');
+  }
+
+  function createAudioCache() {
+    const a = config.audio;
+    if (a.backend === 'off') return undefined;
+    let store = deps.audioStore;
+    if (!store && a.backend === 'fs') {
+      store = new FsAudioStore({ dir: a.dir, maxBytes: a.maxBytes, ttlMs: a.ttlSeconds * 1000, now, log: app.log });
+    }
+    if (!store) throw new Error(`AUDIO_CACHE=${a.backend} needs an audio store (see server.js)`);
+    return new AudioCache({
+      store,
+      ttlSeconds: a.ttlSeconds,
+      urlTtlSeconds: a.urlTtlSeconds,
+      secret: a.urlSecret,
+      timeoutMs: a.downloadTimeoutMs,
+      maxBytes: a.maxFileBytes,
+      fetch: deps.fetch,
+      log: app.log,
+      now,
+    });
+  }
+
+  app.addHook('onClose', async () => {
+    clearInterval(sweepTimer);
+    await Promise.all([cache.close(), audio?.close()]);
+  });
 
   if (config.corsOrigins.length) {
     await app.register(cors, {
       origin: config.corsOrigins.includes('*') ? true : config.corsOrigins,
-      methods: ['GET', 'POST'],
-      allowedHeaders: ['Authorization', 'X-Firebase-AppCheck', 'If-None-Match', 'Content-Type'],
-      exposedHeaders: ['ETag', 'X-Cache', 'Age', 'Retry-After'],
+      methods: ['GET', 'HEAD', 'POST'],
+      allowedHeaders: ['Authorization', 'X-Firebase-AppCheck', 'If-None-Match', 'Content-Type', 'Range', 'If-Range'],
+      exposedHeaders: ['ETag', 'X-Cache', 'X-Audio-Cache', 'Age', 'Retry-After', 'Accept-Ranges', 'Content-Range', 'Content-Length'],
       maxAge: 86400,
     });
   }
@@ -134,13 +174,17 @@ export async function buildApp(deps) {
       scope.get(route.path, async (req, reply) => {
         const path = buildUpstreamPath(route, req.params);
         const query = normalizeQuery(route, req.query);
-        const result = await proxy.get({
+        const proxyReq = {
           path,
           query,
           cacheClass: route.cacheClass,
           uid: principal(req.user),
           rateLimit,
-        });
+          // With audio caching the signed link is replaced, so it needn't limit the entry's TTL.
+          capToExpiresAt: !(route.audioChapter && audio),
+        };
+        let result = await proxy.get(proxyReq);
+        if (route.audioChapter && audio) result = await withCachedAudio(req, reply, result, proxyReq);
         return sendResult(reply, result, req.headers['if-none-match']);
       });
     }
@@ -154,6 +198,110 @@ export async function buildApp(deps) {
     },
     { prefix: '/v1' },
   );
+
+  /**
+   * Audio chapter: make sure the file is in the audio store (downloading it on first request),
+   * then point `resourceUrl` at the proxy's signed /audio link instead of API.Bible's.
+   */
+  async function withCachedAudio(req, reply, result, proxyReq) {
+    if (result.kind !== 'entry' || result.entry.status !== 200) return result;
+    const { audioBibleId, chapterId } = req.params;
+    try {
+      const { cache: audioStatus } = await audio.ensure(audioBibleId, chapterId, {
+        entry: result.entry,
+        // The cached chapter's presigned link has expired: get a new one (one API.Bible call).
+        refetch: async () => {
+          const fresh = await proxy.get({ ...proxyReq, revalidate: true });
+          if (fresh.kind === 'entry' && fresh.entry.status === 200) result = fresh;
+          return fresh;
+        },
+      });
+      reply.header('x-audio-cache', audioStatus);
+    } catch (err) {
+      if (err instanceof NoAudioError) return result; // no audio file for this chapter: pass through
+      req.log.warn({ err: err.message, audioBibleId, chapterId }, 'could not cache audio chapter');
+      // Fall back to API.Bible's own link while it still works.
+      let source;
+      try {
+        source = audio.sourceOf(result.entry);
+      } catch {}
+      if (source) {
+        reply.header('x-audio-cache', 'BYPASS');
+        return { ...result, entry: { ...result.entry, freshUntil: Math.min(result.entry.freshUntil, source.validUntil) } };
+      }
+      if (err instanceof AudioSourceError && err.result?.kind === 'error') return err.result;
+      return { kind: 'error', status: 502, code: 'Bad Gateway', message: 'Audio is temporarily unavailable.' };
+    }
+    const expMs = audio.linkExpiry();
+    const link = publicBaseUrl(req) + audio.signedPath(audioBibleId, chapterId, expMs);
+    const body = audio.rewriteChapter(result.entry.body, link, expMs);
+    // Never let a client keep the JSON longer than the link in it works.
+    const freshUntil = Math.min(result.entry.freshUntil, expMs - 300_000);
+    return { ...result, entry: { ...result.entry, body, etag: etagOf(body), freshUntil } };
+  }
+
+  function publicBaseUrl(req) {
+    return config.publicBaseUrl ?? `${req.protocol}://${req.host}`;
+  }
+
+  // --- Audio files (public; access is by signed link from the chapter response) --
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/audio/:audioBibleId/:chapterId',
+    exposeHeadRoute: false,
+    compress: false,
+    handler: async (req, reply) => {
+      if (!audio) return reply.code(404).send(errorBody(404, 'Not Found', 'Audio caching is disabled.'));
+      const { audioBibleId, chapterId } = req.params;
+      const path = buildUpstreamPath(audioChapterRoute, req.params); // validates both IDs
+      const verdict = audio.verify(audioBibleId, chapterId, req.query.exp, req.query.sig);
+      if (verdict !== 'ok') {
+        const message =
+          verdict === 'expired' ? 'This audio link has expired; request the chapter again for a new one.' : 'Invalid audio link.';
+        return reply.code(403).send(errorBody(403, 'Forbidden', message));
+      }
+
+      let ensured;
+      try {
+        ensured = await audio.ensure(audioBibleId, chapterId, {
+          entry: await cache.get(cacheKey(path, '')),
+          // Only reached when the file isn't stored (purged, expired, lost with an ephemeral disk)
+          // and the cached chapter's link has expired. Holders of a valid link are users who
+          // already passed auth for this chapter; downloads are deduplicated per chapter.
+          refetch: () =>
+            proxy.get({ path, query: '', cacheClass: audioChapterRoute.cacheClass, uid: 'audio-link', rateLimit: false, revalidate: true, capToExpiresAt: false }),
+        });
+      } catch (err) {
+        if (err instanceof NoAudioError) return reply.code(404).send(errorBody(404, 'Not Found', err.message));
+        if (err instanceof AudioSourceError && err.result?.kind === 'error') return sendResult(reply, err.result);
+        req.log.warn({ err: err.message, audioBibleId, chapterId }, 'could not serve audio chapter');
+        return reply.code(502).send(errorBody(502, 'Bad Gateway', 'Audio is temporarily unavailable.'));
+      }
+
+      const { meta, cache: audioStatus } = ensured;
+      const linkSecondsLeft = Math.floor(Number(req.query.exp) - now() / 1000);
+      reply
+        .header('accept-ranges', 'bytes')
+        .header('content-type', meta.contentType)
+        .header('etag', meta.etag)
+        .header('last-modified', new Date(meta.fetchedAt).toUTCString())
+        .header('cache-control', `private, max-age=${Math.max(0, Math.min(linkSecondsLeft, 86400))}`)
+        .header('x-audio-cache', audioStatus);
+      const inm = req.headers['if-none-match'];
+      if (inm && etagMatches(inm, meta.etag)) return reply.code(304).send();
+
+      const ifRange = req.headers['if-range'];
+      const range = ifRange && ifRange !== meta.etag ? undefined : parseRange(req.headers.range, meta.size);
+      if (range === 'unsatisfiable') {
+        return reply.code(416).header('content-range', `bytes */${meta.size}`).send();
+      }
+      const { start, end } = range ?? { start: 0, end: meta.size - 1 };
+      if (range) reply.code(206).header('content-range', `bytes ${start}-${end}/${meta.size}`);
+      reply.header('content-length', end - start + 1);
+      if (req.method === 'HEAD') return reply.send();
+      return reply.send(audio.createReadStream(audioKey(audioBibleId, chapterId), range));
+    },
+  });
 
   function sendResult(reply, result, ifNoneMatch) {
     if (result.kind === 'error') {
@@ -200,6 +348,7 @@ export async function buildApp(deps) {
 
       admin.get('/stats', async () => ({
         cache: { backend: cache.name, memoryEntries: memory.size, ...proxy.stats },
+        audio: audio ? { backend: audio.name, ...audio.stats } : { backend: 'off' },
         upstream: { requests: upstream.requestCount, keys: keys.status() },
       }));
 
@@ -227,8 +376,9 @@ export async function buildApp(deps) {
           const { all, bibleId, audioBibleId } = req.body;
           if (all) {
             const deleted = await cache.clear();
-            req.log.warn({ by: principal(req.user) }, 'cache fully purged');
-            return { purged: 'all', deleted };
+            const audioDeleted = audio ? await audio.purge() : 0;
+            req.log.warn({ by: principal(req.user), audioDeleted }, 'cache fully purged');
+            return { purged: 'all', deleted, audioDeleted };
           }
           const prefixes = [];
           for (const [base, id] of [['/bibles', bibleId], ['/audio-bibles', audioBibleId]]) {
@@ -238,8 +388,10 @@ export async function buildApp(deps) {
             prefixes.push(`${base}/${enc}?`, `${base}/${enc}/`, `${base}?`);
           }
           const deleted = await cache.deleteByPrefix(prefixes);
-          req.log.warn({ by: principal(req.user), bibleId, audioBibleId, deleted }, 'cache purged');
-          return { purged: prefixes, deleted };
+          // Stored audio files too: a removal request must take the audio down as well.
+          const audioDeleted = audio && audioBibleId ? await audio.purge(audioBibleId) : 0;
+          req.log.warn({ by: principal(req.user), bibleId, audioBibleId, deleted, audioDeleted }, 'cache purged');
+          return { purged: prefixes, deleted, audioDeleted };
         },
       );
     },

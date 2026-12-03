@@ -22,7 +22,8 @@ export class BibleProxy {
     const key = cacheKey(req.path, req.query);
     const cached = await this.opts.cache.get(key);
 
-    if (cached && cached.freshUntil > this.now()) {
+    // `revalidate` skips a fresh hit (e.g. the cached audio chapter's signed URL has expired).
+    if (cached && cached.freshUntil > this.now() && !req.revalidate) {
       this.stats.hits++;
       return { kind: 'entry', entry: cached, cache: 'HIT' };
     }
@@ -69,8 +70,9 @@ export class BibleProxy {
       if (outcome.type === 'ok') {
         freshMs = ttlSeconds[req.cacheClass] * 1000;
         hardMs = Math.max(freshMs, this.opts.staleIfErrorSeconds * 1000);
-        // Signed URLs (audio) must not outlive their own expiry.
-        const exp = findExpiresAt(outcome.json);
+        // Signed URLs (audio) must not outlive their own expiry, unless the caller replaces them
+        // (audio caching hands out its own URLs and revalidates when it needs a fresh one).
+        const exp = req.capToExpiresAt === false ? undefined : findExpiresAt(outcome.json);
         if (exp !== undefined) {
           const remaining = exp - fetchedAt - 60_000;
           freshMs = Math.min(freshMs, remaining);
@@ -121,7 +123,7 @@ export function etagOf(body) {
 }
 
 /** Look for `data.expiresAt` (epoch seconds/ms or ISO date) in an API.Bible response. */
-function findExpiresAt(json) {
+export function findExpiresAt(json) {
   const data = json?.data;
   const v = data && typeof data === 'object' && !Array.isArray(data) ? data.expiresAt : undefined;
   if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;

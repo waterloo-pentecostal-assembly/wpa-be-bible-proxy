@@ -155,8 +155,8 @@ describe('caching', () => {
     expect(res.body).toBe('');
   });
 
-  it('caps audio entries at the signed URL expiry', async () => {
-    ctx = await makeApp();
+  it('caps audio entries at the signed URL expiry when audio caching is off', async () => {
+    ctx = await makeApp({ AUDIO_CACHE: 'off' });
     const url = '/v1/audio-bibles/105a06b6146d11e7-01/chapters/GEN.1';
     ctx.upstream.responder = () =>
       json(200, { data: { resourceUrl: 'https://cdn/x.mp3', expiresAt: Math.floor((ctx.clock.t + 3600_000) / 1000) } });

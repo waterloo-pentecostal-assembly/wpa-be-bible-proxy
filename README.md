@@ -13,6 +13,7 @@ An authenticated caching proxy between the WPA BE apps (web and mobile) and [API
 - **Firebase auth.** Every `/v1/*` call needs `Authorization: Bearer <Firebase ID token>` from an accepted Firebase project: `wpa-be-app` (prod) or `wpa-be-app-dev` (dev). Tokens are verified with `firebase-admin` (signature, expiry, audience, issuer). App Check, rejecting anonymous users and revocation checks are optional.
 - **API keys stay on the server.** API.Bible keys live only in the proxy's environment. They are never logged or returned, and `/admin/stats` shows them masked. A key that gets a 429 or 401 is paused, and the next key is tried.
 - **Caching that saves quota.** Identical requests share one cache entry and one in-flight API.Bible call, so 1,000 users opening John 3:16 cost **one** call. Query strings are normalized, and unknown parameters are rejected so clients can't bypass the cache. Stale content is served if API.Bible is down or out of quota. ETag/304 saves mobile bandwidth.
+- **Audio files cached too.** The first request for an audio chapter downloads the file from API.Bible's expiring presigned link into storage (local disk or Firebase Storage). Responses then point `resourceUrl` at a signed link on the proxy, which supports byte ranges for seeking.
 - **Abuse protection.** Per-user limits per minute, with a stricter limit on cache misses (the only requests that use your API.Bible quota).
 - **Admin console.** `/debug/` is a browser console for wpa-be-app admins. It signs in the same way as wpa-be-admin.
 - **Follows API.Bible's terms.** Content is never served more than 29 days after it was fetched (§11 requires ≤ 30), and an admin purge endpoint handles removal requests (§13.2: 24 h).
@@ -69,6 +70,10 @@ src/
   upstream.js        API.Bible HTTP client with per-key failover
   keyPool.js         API key priority, cooldowns, masking
   singleflight.js    merges concurrent requests for the same key
+  audio/
+    audioCache.js    audio chapters: download into the store, signed /audio links, 29-day ceiling
+    stores.js        audio file stores: local directory (fs) or Firebase Storage / GCS bucket (gcs)
+    range.js         HTTP Range header parsing for the /audio endpoint
   rateLimit.js       fixed-window per-user limiter (memory or Redis)
   debugUi.js         serves the /debug console (static files + public Firebase web config)
   cache/
@@ -95,8 +100,47 @@ docker-compose.yml   local proxy + Redis
 
 - **Stale-if-error:** after an entry stops being fresh, it can still be served while API.Bible is down or out of quota, up to `CACHE_STALE_IF_ERROR_SECONDS` (default and maximum 29 days after fetching).
 - **29-day ceiling:** every TTL is clamped to 29 days, whatever is configured (API.Bible Terms §11).
-- **Audio:** audio chapter responses contain signed URLs, so they're never cached past their `expiresAt` (minus a minute).
+- **Audio:** see [Audio files](#audio-files). With `AUDIO_CACHE=off`, audio chapter responses are passed through with API.Bible's signed URLs, so they're never cached past their `expiresAt` (minus a minute).
 - **Client caching:** responses carry `Cache-Control: private, max-age=…`, up to `CLIENT_MAX_AGE_SECONDS` (1 h), plus an `ETag`. A client that sends `If-None-Match` gets `304` when nothing changed.
+
+### Audio files
+
+API.Bible's audio chapter response (`GET /v1/audio-bibles/{id}/chapters/{chapterId}`) includes `data.resourceUrl`, a presigned link to the chapter's audio file. The link expires (`data.expiresAt`), and API.Bible advises downloading the file quickly rather than streaming from the link. The proxy does that download for you:
+
+1. **First request for a chapter:** the proxy fetches the chapter JSON as usual. It then streams the audio file from `resourceUrl` straight into the audio store, without buffering it in memory, and waits until the file is stored. Concurrent requests for the same chapter share one download.
+2. **The response** is API.Bible's JSON with two fields changed:
+   - `resourceUrl` points at the proxy: `https://<proxy>/audio/{id}/{chapterId}?exp=…&sig=…`
+   - `expiresAt` is that link's expiry, in the same format API.Bible used (epoch seconds)
+
+   Everything else, including `timecodes` and `meta`, is unchanged. Header `X-Audio-Cache` says whether the file was already stored: `HIT`, `MISS` or `BYPASS` (see below).
+3. **The `/audio` link** serves the stored file. No Firebase token is needed, because an `<audio>` element can't send one. Instead the link is signed (HMAC with `AUDIO_URL_SECRET`) and valid for `AUDIO_URL_TTL_SECONDS` (24 h). The endpoint supports `Range` (206), `HEAD`, `ETag`/`If-None-Match` and `If-Range`, which players such as Safari/AVPlayer and ExoPlayer need for seeking. An expired or tampered link gets `403`; fetch the chapter again for a new one.
+4. **Later requests** for the chapter are served from storage with no download. The chapter JSON is cached for the normal content TTL, no longer capped at API.Bible's link expiry. If the stored file has gone (purged, expired, or lost with an ephemeral disk) and the cached link has expired, the proxy fetches the chapter again for a fresh link (one API.Bible call) and downloads the file again.
+
+**Details:**
+
+- **29-day ceiling:** stored files are downloaded again after `CACHE_TTL_AUDIO_SECONDS` (29 days, the maximum allowed).
+- **Purge:** `POST /admin/cache/purge` with `audioBibleId` (or `all`) also deletes the stored files.
+- **Download failure:** if API.Bible's link fails, returns something that isn't audio, or the file exceeds `AUDIO_MAX_FILE_MB`, the response keeps API.Bible's own `resourceUrl` while it's still valid (`X-Audio-Cache: BYPASS`). Otherwise the proxy returns `502`.
+- **Chapters with no audio** (no `resourceUrl`) are passed through unchanged.
+
+**Where files are stored (`AUDIO_CACHE`):**
+
+| Value | Store | Good for |
+|---|---|---|
+| `fs` (default) | Local directory `AUDIO_CACHE_DIR` (default: OS temp dir), capped at `AUDIO_CACHE_MAX_MB`; the oldest downloads are evicted first. A sweep runs hourly and after writes. | Development; hosts with a persistent disk (e.g. a Render disk mounted at `/var/data`). On an ephemeral disk, files are downloaded again after every restart or sleep. |
+| `gcs` | Firebase Storage / Google Cloud Storage bucket `AUDIO_CACHE_BUCKET`, under `AUDIO_CACHE_PREFIX`. Accessed with the admin project's service account. | Production: survives restarts and is shared by every instance. |
+| `off` | Nothing stored; API.Bible's links are passed through. | Clients that handle downloading themselves. |
+
+To set up `gcs`:
+
+1. Use the project's default Firebase Storage bucket (Firebase console → Storage, e.g. `wpa-be-app.firebasestorage.app`) or any GCS bucket.
+2. Give the service account in `service-account.json` read/write access to the bucket. Firebase Admin service accounts usually have it already; otherwise grant "Storage Object Admin".
+3. Optionally add a lifecycle rule deleting objects under `bible-proxy-audio/` after 29 days. The proxy already ignores older files, so this only frees up storage.
+4. Set `AUDIO_CACHE=gcs` and `AUDIO_CACHE_BUCKET=<bucket>`.
+
+Files are never public; clients only reach them through the proxy's signed links.
+
+**Set `AUDIO_URL_SECRET`** (≥ 32 random characters) in production. Without it, each process picks a random key, so links break on restart and don't work across instances. `render.yaml` has Render generate one.
 
 ### Redis (optional)
 
@@ -154,7 +198,8 @@ Paths are the same as API.Bible v1. To migrate a client, change the base URL fro
 | `GET /v1/bibles/{bibleId}/verses/{verseId}` | content |
 | `GET /v1/bibles/{bibleId}/search?query=…` | search |
 | `GET /v1/audio-bibles[/{id}[/books[/{bookId}[/chapters]]]]` | metadata |
-| `GET /v1/audio-bibles/{id}/chapters/{chapterId}` | content (capped at the signed URL's `expiresAt`) |
+| `GET /v1/audio-bibles/{id}/chapters/{chapterId}` | content; the audio file is stored and `resourceUrl` points at `/audio` (see [Audio files](#audio-files)) |
+| `GET /audio/{id}/{chapterId}?exp=…&sig=…` | the stored audio file. No token needed: the link from the chapter response is signed. Supports `Range`. |
 
 Each route accepts only the query parameters API.Bible documents for it (see `src/routes.js`). Anything else returns `400`.
 
@@ -173,7 +218,7 @@ You only get versions your API.Bible plan is licensed for. Others return `403`.
 
 ### Response headers
 
-`X-Cache: HIT | MISS | STALE`, `Age`, `ETag`, `Cache-Control: private, max-age=…` (`no-cache` for stale copies), and `Retry-After` on `429`/`503`.
+`X-Cache: HIT | MISS | STALE`, `X-Audio-Cache: HIT | MISS | BYPASS` (audio chapters and `/audio`), `Age`, `ETag`, `Cache-Control: private, max-age=…` (`no-cache` for stale copies), and `Retry-After` on `429`/`503`.
 
 ### Errors
 
@@ -197,7 +242,7 @@ All need an admin's ID token (see [Authentication](#authentication)).
 |---|---|
 | `GET /admin/whoami` | `{ uid, email, projectId }` of the signed-in admin |
 | `GET /admin/stats` | cache counters, API.Bible call count, masked key status |
-| `POST /admin/cache/purge` | `{"all": true}`, `{"bibleId": "…"}` or `{"audioBibleId": "…"}` |
+| `POST /admin/cache/purge` | `{"all": true}`, `{"bibleId": "…"}` or `{"audioBibleId": "…"}`. `all` and `audioBibleId` also delete stored audio files. |
 | `GET /admin/routes` | the route allowlist |
 | `GET /admin/v1/…` | same as `/v1/…` without the client checks (App Check, anonymous users) and without per-user rate limits. Still cached. |
 
@@ -276,6 +321,10 @@ Only `API_BIBLE_KEYS` is required. [`.env.example`](.env.example) lists every va
 | `RATE_LIMIT_REQUESTS_PER_MINUTE` | `300` | per user, all requests |
 | `RATE_LIMIT_UPSTREAM_PER_MINUTE` | `30` | per user, cache misses only |
 | `CACHE_TTL_*_SECONDS` | see [Caching](#caching) | freshness per cache class |
+| `AUDIO_CACHE` | `fs` | where audio files are stored: `fs`, `gcs` or `off` (see [Audio files](#audio-files)) |
+| `AUDIO_CACHE_BUCKET` | | bucket for `AUDIO_CACHE=gcs`, e.g. `wpa-be-app.firebasestorage.app` |
+| `AUDIO_URL_SECRET` | (random per process) | key for signing `/audio` links; set it in production |
+| `PUBLIC_BASE_URL` | request host | public origin used in `/audio` links |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Render sets `PORT` itself |
 
 ### Firebase files
@@ -359,6 +408,9 @@ Use `node src/server.js` as the start command rather than `npm start`. Render pr
 | `MEMORY_CACHE_MAX_MB` | `64` | free and starter instances have 512 MB RAM |
 | `LOG_LEVEL` | `info` | |
 | `ALLOW_ANONYMOUS_USERS` | `false` | set `true` if the app uses Firebase Anonymous Auth |
+| `AUDIO_URL_SECRET` | (generated by Render) | signs `/audio` links |
+
+The instance's disk is ephemeral, so with the default `AUDIO_CACHE=fs`, audio files are downloaded again after each restart, deploy or free-tier sleep. To keep them, switch to `AUDIO_CACHE=gcs` (see [Audio files](#audio-files)), or attach a Render disk (paid plans) and point `AUDIO_CACHE_DIR` at it. Audio is served through the proxy, so it counts towards Render's outbound bandwidth.
 
 Don't set `PORT`; Render provides it. Changing a variable in the dashboard redeploys the service.
 

@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { z } from 'zod';
 
 /**
@@ -84,9 +86,39 @@ const EnvSchema = z.object({
   /** Requests that miss the cache and cost an API.Bible call. Protects your monthly quota. */
   RATE_LIMIT_UPSTREAM_PER_MINUTE: int(30, 1),
 
+  // --- Audio file caching ---
+  /**
+   * Where audio chapter files are stored after the first request: "fs" (local directory),
+   * "gcs" (Firebase / Google Cloud Storage bucket) or "off" (pass API.Bible's links through).
+   */
+  AUDIO_CACHE: z.enum(['fs', 'gcs', 'off']).default('fs'),
+  AUDIO_CACHE_DIR: z.string().min(1).default(join(tmpdir(), 'wpa-be-bible-proxy-audio')),
+  /** fs only: oldest downloads are deleted beyond this size. */
+  AUDIO_CACHE_MAX_MB: int(2048, 1),
+  /** gcs only: bucket name, e.g. wpa-be-app.firebasestorage.app */
+  AUDIO_CACHE_BUCKET: z.string().trim().min(1).optional(),
+  /** gcs only: object name prefix; purges never touch anything outside it. */
+  AUDIO_CACHE_PREFIX: z.string().regex(/^[^/].*\/$/, 'must not start with "/" and must end with "/"').default('bible-proxy-audio/'),
+  /** Max age of a stored audio file before it is downloaded again. */
+  CACHE_TTL_AUDIO_SECONDS: ttl(MAX_CONTENT_AGE_SECONDS),
+  /** HMAC key for the proxy's signed audio links. Random per process when unset. */
+  AUDIO_URL_SECRET: z.string().min(32, 'AUDIO_URL_SECRET must be at least 32 characters').optional(),
+  /** How long a signed audio link handed to clients stays valid. */
+  AUDIO_URL_TTL_SECONDS: int(24 * 3600, 600),
+  AUDIO_DOWNLOAD_TIMEOUT_MS: int(120_000, 1000),
+  AUDIO_MAX_FILE_MB: int(200, 1),
+  /**
+   * Public origin used in signed audio links, e.g. https://wpa-be-bible-proxy.onrender.com.
+   * Defaults to the request's own protocol and host (honouring X-Forwarded-* when TRUST_PROXY).
+   */
+  PUBLIC_BASE_URL: z.url().optional(),
+
   // --- HTTP ---
   /** Comma-separated origins allowed for browser clients. Empty = CORS disabled. "*" = any. */
   CORS_ORIGINS: csv,
+}).refine((c) => c.AUDIO_CACHE !== 'gcs' || c.AUDIO_CACHE_BUCKET, {
+  path: ['AUDIO_CACHE_BUCKET'],
+  message: 'AUDIO_CACHE_BUCKET is required when AUDIO_CACHE=gcs',
 });
 
 export function loadConfig(env = process.env) {
@@ -133,6 +165,19 @@ export function loadConfig(env = process.env) {
       requestsPerMinute: c.RATE_LIMIT_REQUESTS_PER_MINUTE,
       upstreamPerMinute: c.RATE_LIMIT_UPSTREAM_PER_MINUTE,
     },
+    audio: {
+      backend: c.AUDIO_CACHE,
+      dir: c.AUDIO_CACHE_DIR,
+      maxBytes: c.AUDIO_CACHE_MAX_MB * 1024 * 1024,
+      bucket: c.AUDIO_CACHE_BUCKET,
+      prefix: c.AUDIO_CACHE_PREFIX,
+      ttlSeconds: c.CACHE_TTL_AUDIO_SECONDS,
+      urlSecret: c.AUDIO_URL_SECRET,
+      urlTtlSeconds: c.AUDIO_URL_TTL_SECONDS,
+      downloadTimeoutMs: c.AUDIO_DOWNLOAD_TIMEOUT_MS,
+      maxFileBytes: c.AUDIO_MAX_FILE_MB * 1024 * 1024,
+    },
+    publicBaseUrl: c.PUBLIC_BASE_URL?.replace(/\/+$/, ''),
     corsOrigins: c.CORS_ORIGINS,
   };
 }

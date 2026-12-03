@@ -30,6 +30,19 @@ services:
       # Set to "true" if the app signs users in with Firebase Anonymous Auth; otherwise they get 403.
       - key: ALLOW_ANONYMOUS_USERS
         value: "false"
+      # Audio chapter files are downloaded once and served by the proxy via signed links.
+      # Render generates the signing key once; links then survive restarts and deploys.
+      - key: AUDIO_URL_SECRET
+        generateValue: true
+      # Render's disk is ephemeral (files are re-downloaded after each restart/sleep). To keep them,
+      # store them in Firebase Storage instead (see "Audio files" in README.md):
+      # - key: AUDIO_CACHE
+      #   value: gcs
+      # - key: AUDIO_CACHE_BUCKET
+      #   value: wpa-be-app.firebasestorage.app
+      # Optional: public URL used in audio links (defaults to the request's host).
+      # - key: PUBLIC_BASE_URL
+      #   value: https://wpa-be-bible-proxy.onrender.com
       # Optional: shared cache + rate limits. Uncomment together with the keyvalue service below.
       # - key: REDIS_URL
       #   fromService:

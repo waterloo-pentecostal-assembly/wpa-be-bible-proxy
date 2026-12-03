@@ -1,5 +1,7 @@
 import { cert, initializeApp } from 'firebase-admin/app';
+import { getStorage } from 'firebase-admin/storage';
 import { buildApp } from './app.js';
+import { GcsAudioStore } from './audio/stores.js';
 import { FirebaseVerifier } from './auth.js';
 import { loadConfig } from './config/config.js';
 import { loadFirebaseSetup } from './config/firebase.js';
@@ -22,11 +24,22 @@ const firebaseApps = projectIds.length
     })
   : [initializeApp()];
 
+// AUDIO_CACHE=gcs: audio files go to a Firebase Storage / GCS bucket, accessed with the admin
+// project's service account (falls back to the first app / Application Default Credentials).
+const audioStore =
+  config.audio.backend === 'gcs'
+    ? new GcsAudioStore({
+        bucket: getStorage(firebaseApps.find((a) => a.name === firebaseSetup.adminProjectId) ?? firebaseApps[0]).bucket(config.audio.bucket),
+        prefix: config.audio.prefix,
+      })
+    : undefined;
+
 const app = await buildApp({
   config,
   verifier: new FirebaseVerifier(firebaseApps, config.firebase.checkRevoked),
   adminProjectId: firebaseSetup.adminProjectId,
   firebaseClientConfigs: firebaseSetup.clientConfigs,
+  audioStore,
 });
 
 let shuttingDown = false;
@@ -54,6 +67,6 @@ if (!firebaseSetup.clientConfigs.length) {
 
 await app.listen({ port: config.port, host: config.host });
 app.log.info(
-  { firebaseProjects: projectIds.length ? projectIds : '(inferred)', adminProject: firebaseSetup.adminProjectId ?? '(any)', firebaseConfig: firebaseSetup.sources, keys: config.upstream.keys.length, cache: config.cache.redisUrl ? 'memory+redis' : 'memory' },
+  { firebaseProjects: projectIds.length ? projectIds : '(inferred)', adminProject: firebaseSetup.adminProjectId ?? '(any)', firebaseConfig: firebaseSetup.sources, keys: config.upstream.keys.length, cache: config.cache.redisUrl ? 'memory+redis' : 'memory', audioCache: config.audio.backend === 'off' ? 'off' : `${config.audio.backend} (${config.audio.backend === 'gcs' ? `gs://${config.audio.bucket}/${config.audio.prefix}` : config.audio.dir})` },
   'WPA BE Bible Proxy ready',
 );

@@ -37,14 +37,15 @@ export const ROUTES = [
   { path: '/bibles/:bibleId/verses/:verseId', cacheClass: 'content', query: [...CONTENT_QUERY, 'use-org-id'] },
   { path: '/bibles/:bibleId/search', cacheClass: 'search', query: SEARCH_QUERY },
 
-  // Audio bibles. Chapter responses carry signed resource URLs; their TTL is additionally
-  // capped by the `expiresAt` field in the body (see proxy.js).
+  // Audio bibles. Chapter responses carry a presigned `resourceUrl`. With audio caching on
+  // (`audioChapter`, see audio/audioCache.js) the file is stored and the link rewritten to the
+  // proxy; with it off, the entry's TTL is capped by the `expiresAt` field (see proxy.js).
   { path: '/audio-bibles', cacheClass: 'metadata', query: [...BIBLE_LIST_QUERY, 'bibleId'] },
   { path: '/audio-bibles/:audioBibleId', cacheClass: 'metadata', query: [] },
   { path: '/audio-bibles/:audioBibleId/books', cacheClass: 'metadata', query: ['include-chapters'] },
   { path: '/audio-bibles/:audioBibleId/books/:bookId', cacheClass: 'metadata', query: ['include-chapters'] },
   { path: '/audio-bibles/:audioBibleId/books/:bookId/chapters', cacheClass: 'metadata', query: [] },
-  { path: '/audio-bibles/:audioBibleId/chapters/:chapterId', cacheClass: 'content', query: [] },
+  { path: '/audio-bibles/:audioBibleId/chapters/:chapterId', cacheClass: 'content', query: [], audioChapter: true },
 ];
 
 /**
