@@ -22,6 +22,9 @@ services:
       # API.Bible key(s), comma-separated (first = primary). Prompted for when the Blueprint is created.
       - key: API_BIBLE_KEYS
         sync: false
+      # The only text Bibles the app may use: NIV 2011, NLT, CSB (see "Bible versions" in README.md).
+      - key: ALLOWED_BIBLE_IDS
+        value: 78a9f6124f344018-01,d6e14a625393b4da-01,a556c5305ee15c3f-01
       # Free and starter instances have 512 MB RAM; leave room for Node and firebase-admin.
       - key: MEMORY_CACHE_MAX_MB
         value: "64"

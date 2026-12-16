@@ -39,7 +39,7 @@ What happens to `GET /v1/bibles/{bibleId}/verses/JHN.3.16`:
 
 1. **Authenticate** (`src/auth.js`). The bearer token's `aud` claim picks the Firebase project, and that project verifies the token. Missing or invalid tokens get `401`. Anonymous users get `403` unless allowed. App Check is checked if required.
 2. **Per-user request limit** (`src/rateLimit.js`). Counted per `project/uid`, `RATE_LIMIT_REQUESTS_PER_MINUTE` (default 300). Over the limit: `429` with `Retry-After`. Not applied on `/admin/v1`.
-3. **Validate and normalize** (`src/routes.js`). The path must match the route allowlist, and path IDs must look like API.Bible IDs (`400` otherwise). Query parameters must be ones API.Bible documents for that route, each given once. They're trimmed and sorted, so `?b=1&a=2` and `?a=2&b=1` share a cache entry.
+3. **Validate and normalize** (`src/routes.js`). The path must match the route allowlist, and path IDs must look like API.Bible IDs (`400` otherwise). With `ALLOWED_BIBLE_IDS` set, a `{bibleId}` outside the list gets `404` here, and the Bible list is narrowed to the list. Query parameters must be ones API.Bible documents for that route, each given once. They're trimmed and sorted, so `?b=1&a=2` and `?a=2&b=1` share a cache entry.
 4. **Cache lookup** (`src/proxy.js`, `src/cache/`). Memory first, then Redis if configured. A fresh entry is returned at once (`X-Cache: HIT`).
 5. **Merge identical requests** (`src/singleflight.js`). If the same key is already being fetched, the request waits for that result instead of making another call.
 6. **Per-user upstream budget.** A request that would cost an API.Bible call counts against `RATE_LIMIT_UPSTREAM_PER_MINUTE` (default 30). Over budget: a stale copy if there is one, otherwise `429`. Not applied on `/admin/v1`.
@@ -216,6 +216,25 @@ The version is the `{bibleId}` in the path. There's no server-side default. For 
 
 You only get versions your API.Bible plan is licensed for. Others return `403`.
 
+#### Allowed versions
+
+`ALLOWED_BIBLE_IDS` limits the app to a chosen set of versions. It's set in `render.yaml` to:
+
+| Version | API.Bible ID |
+|---|---|
+| NIV (2011) | `78a9f6124f344018-01` |
+| NLT | `d6e14a625393b4da-01` |
+| CSB | `a556c5305ee15c3f-01` |
+
+With it set:
+
+- `GET /v1/bibles` lists only these. The proxy adds API.Bible's `ids` filter to the request (the overlap with the client's own `ids`, if any), so the response keeps API.Bible's shape. Asking only for other versions returns `{"data":[]}`.
+- Every `/v1/bibles/{bibleId}/…` request for another version gets `404 Bible version not available`, before the cache and API.Bible, so it costs no quota.
+- The same applies to `/admin/v1`, so the admin console (and the series it creates) can only use these versions too.
+- Audio Bibles (`/audio-bibles`) aren't restricted.
+
+Empty or unset means no restriction. To add a version once your plan is licensed for it, find its ID (`GET /admin/v1/bibles?abbreviation=ESV` or the debug console), add it to `ALLOWED_BIBLE_IDS` on Render, and redeploy. No code change is needed. NKJV, NASB and ESV aren't available on the current plan.
+
 ### Response headers
 
 `X-Cache: HIT | MISS | STALE`, `X-Audio-Cache: HIT | MISS | BYPASS` (audio chapters and `/audio`), `Age`, `ETag`, `Cache-Control: private, max-age=…` (`no-cache` for stale copies), and `Retry-After` on `429`/`503`.
@@ -310,6 +329,7 @@ Only `API_BIBLE_KEYS` is required. [`.env.example`](.env.example) lists every va
 | Variable | Default | Purpose |
 |---|---|---|
 | `API_BIBLE_KEYS` | (required) | API.Bible key(s), comma-separated; the first is primary |
+| `ALLOWED_BIBLE_IDS` | (all) | the only text Bibles clients may use, as API.Bible IDs (see [Allowed versions](#allowed-versions)) |
 | `ALLOW_ANONYMOUS_USERS` | `false` | allow Firebase Anonymous Auth users |
 | `FIREBASE_REQUIRE_APP_CHECK` | `false` | require `X-Firebase-AppCheck` |
 | `FIREBASE_CHECK_REVOKED` | `false` | reject revoked/disabled users on every `/v1` call (extra Firebase round-trip). Admin requests always check. |

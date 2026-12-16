@@ -13,7 +13,7 @@ import { TieredStore } from './cache/tiered.js';
 import { KeyPool } from './keyPool.js';
 import { BibleProxy, cacheKey, etagOf } from './proxy.js';
 import { MemoryRateLimiter, RedisRateLimiter } from './rateLimit.js';
-import { buildUpstreamPath, ID_PATTERN, normalizeQuery, RequestValidationError, ROUTES } from './routes.js';
+import { BibleNotAllowedError, buildUpstreamPath, ID_PATTERN, normalizeQuery, RequestValidationError, restrictBibles, ROUTES } from './routes.js';
 import { ApiBibleClient } from './upstream.js';
 
 export async function buildApp(deps) {
@@ -120,6 +120,9 @@ export async function buildApp(deps) {
     if (err instanceof RequestValidationError) {
       return reply.code(400).send(errorBody(400, 'Bad Request', err.message));
     }
+    if (err instanceof BibleNotAllowedError) {
+      return reply.code(404).send(errorBody(404, 'Not Found', err.message));
+    }
     const status = err.statusCode;
     if (status && status >= 400 && status < 500) {
       return reply.code(status).send(errorBody(status, STATUS_CODES[status] ?? 'Error', err.message));
@@ -173,7 +176,10 @@ export async function buildApp(deps) {
     for (const route of ROUTES) {
       scope.get(route.path, async (req, reply) => {
         const path = buildUpstreamPath(route, req.params);
-        const query = normalizeQuery(route, req.query);
+        // Repeated parameters are left for normalizeQuery to reject.
+        const raw = restrictBibles(route, req.params, req.query, config.allowedBibleIds);
+        if (raw === null) return reply.type('application/json; charset=utf-8').send(EMPTY_BIBLE_LIST);
+        const query = normalizeQuery(route, raw);
         const proxyReq = {
           path,
           query,
@@ -350,6 +356,8 @@ export async function buildApp(deps) {
         cache: { backend: cache.name, memoryEntries: memory.size, ...proxy.stats },
         audio: audio ? { backend: audio.name, ...audio.stats } : { backend: 'off' },
         upstream: { requests: upstream.requestCount, keys: keys.status() },
+        // [] = every Bible the keys are licensed for.
+        allowedBibleIds: config.allowedBibleIds,
       }));
 
       /**
@@ -400,6 +408,9 @@ export async function buildApp(deps) {
 
   return app;
 }
+
+/** `/bibles` when none of the Bibles a client asked for (`ids`) is allowed. */
+const EMPTY_BIBLE_LIST = '{"data":[]}';
 
 function etagMatches(header, etag) {
   if (header.trim() === '*') return true;

@@ -41,6 +41,12 @@ const EnvSchema = z.object({
   /** Comma-separated. First key is primary; others are used for failover / rotation. */
   API_BIBLE_KEYS: csv.refine((keys) => keys.length > 0, 'API_BIBLE_KEYS must contain at least one key'),
   UPSTREAM_TIMEOUT_MS: int(10_000, 100),
+  /**
+   * Comma-separated API.Bible IDs of the only text Bibles clients may use. `/bibles` lists only
+   * these and every `/bibles/{bibleId}/...` request for another version gets 404. Empty = every
+   * Bible the keys are licensed for.
+   */
+  ALLOWED_BIBLE_IDS: csv.refine((ids) => ids.every((id) => /^[A-Za-z0-9][A-Za-z0-9._,:-]{0,127}$/.test(id) && !id.includes(',')), 'ALLOWED_BIBLE_IDS must be API.Bible IDs'),
 
   // --- Firebase ---
   /**
@@ -140,6 +146,7 @@ export function loadConfig(env = process.env) {
       keys: c.API_BIBLE_KEYS,
       timeoutMs: c.UPSTREAM_TIMEOUT_MS,
     },
+    allowedBibleIds: [...new Set(c.ALLOWED_BIBLE_IDS)].sort(),
     firebase: {
       projectIds,
       adminProjectId: c.FIREBASE_ADMIN_PROJECT_ID,

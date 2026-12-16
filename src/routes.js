@@ -23,7 +23,7 @@ const SEARCH_QUERY = ['query', 'limit', 'offset', 'sort', 'range', 'fuzziness'];
 
 export const ROUTES = [
   // Text bibles
-  { path: '/bibles', cacheClass: 'metadata', query: BIBLE_LIST_QUERY },
+  { path: '/bibles', cacheClass: 'metadata', query: BIBLE_LIST_QUERY, bibleList: true },
   { path: '/bibles/:bibleId', cacheClass: 'metadata', query: [] },
   { path: '/bibles/:bibleId/books', cacheClass: 'metadata', query: BOOKS_QUERY },
   { path: '/bibles/:bibleId/books/:bookId', cacheClass: 'metadata', query: ['include-chapters'] },
@@ -57,6 +57,31 @@ export const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._,:-]{0,127}$/;
 export const MAX_QUERY_VALUE_LENGTH = 256;
 
 export class RequestValidationError extends Error {}
+
+/** A text Bible that isn't in ALLOWED_BIBLE_IDS (answered with 404). */
+export class BibleNotAllowedError extends Error {
+  constructor() {
+    super('Bible version not available');
+  }
+}
+
+/**
+ * Applies ALLOWED_BIBLE_IDS (`allowed`, sorted; empty = no restriction) before anything is
+ * cached or fetched. Returns the query to use, or `null` when the answer is an empty Bible
+ * list. Throws BibleNotAllowedError for a `/bibles/{bibleId}/...` request outside the list.
+ *
+ * The Bible list is narrowed with API.Bible's own `ids` filter (the overlap with the client's
+ * `ids`, if any), so the response keeps API.Bible's shape and the restriction is part of the
+ * cache key: lists cached before it was set are never served.
+ */
+export function restrictBibles(route, params, rawQuery, allowed) {
+  if (!allowed.length) return rawQuery;
+  if (params.bibleId !== undefined && !allowed.includes(params.bibleId)) throw new BibleNotAllowedError();
+  if (!route.bibleList || Array.isArray(rawQuery.ids)) return rawQuery; // normalizeQuery rejects a repeated ids
+  const asked = typeof rawQuery.ids === 'string' && rawQuery.ids.trim() ? rawQuery.ids.split(',').map((s) => s.trim()) : undefined;
+  const ids = asked ? allowed.filter((id) => asked.includes(id)) : allowed;
+  return ids.length ? { ...rawQuery, ids: ids.join(',') } : null;
+}
 
 /** Build the upstream path from a route template and validated params. */
 export function buildUpstreamPath(route, params) {

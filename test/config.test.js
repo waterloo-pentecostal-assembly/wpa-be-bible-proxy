@@ -20,4 +20,10 @@ describe('config', () => {
       loadConfig({ API_BIBLE_KEYS: 'k', FIREBASE_PROJECT_ID: 'a', FIREBASE_PROJECT_IDS: 'a, b' }).firebase.projectIds,
     ).toEqual(['a', 'b']);
   });
+
+  it('reads ALLOWED_BIBLE_IDS as a sorted, de-duplicated list; empty means no restriction', () => {
+    expect(loadConfig({ API_BIBLE_KEYS: 'k' }).allowedBibleIds).toEqual([]);
+    expect(loadConfig({ API_BIBLE_KEYS: 'k', ALLOWED_BIBLE_IDS: ' b-01, a-01 ,b-01,' }).allowedBibleIds).toEqual(['a-01', 'b-01']);
+    expect(() => loadConfig({ API_BIBLE_KEYS: 'k', ALLOWED_BIBLE_IDS: 'a-01,../x' })).toThrow(/ALLOWED_BIBLE_IDS/);
+  });
 });

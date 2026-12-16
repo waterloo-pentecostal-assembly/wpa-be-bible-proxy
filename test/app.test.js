@@ -266,3 +266,64 @@ describe('admin', () => {
     expect(stats.upstream.keys[0].key).toBe('key-…1234');
   });
 });
+
+describe('allowed Bibles (ALLOWED_BIBLE_IDS)', () => {
+  const NIV = '78a9f6124f344018-01';
+  const NLT = 'd6e14a625393b4da-01';
+  const ALLOWED = { ALLOWED_BIBLE_IDS: `${NLT},${NIV}` };
+
+  it('lists only the allowed Bibles, via API.Bible\'s ids filter', async () => {
+    ctx = await makeApp(ALLOWED);
+    const res = await ctx.get('/v1/bibles?language=eng');
+    expect(res.statusCode).toBe(200);
+    expect(ctx.upstream.calls.map((c) => c.url)).toEqual([`/v1/bibles?ids=${NIV}%2C${NLT}&language=eng`]);
+    expect((await ctx.get('/v1/bibles?language=eng')).headers['x-cache']).toBe('HIT');
+  });
+
+  it('narrows a client ids filter to the allowed Bibles', async () => {
+    ctx = await makeApp(ALLOWED);
+    await ctx.get(`/v1/bibles?ids=${BIBLE},${NLT}`);
+    expect(ctx.upstream.calls.map((c) => c.url)).toEqual([`/v1/bibles?ids=${NLT}`]);
+
+    const none = await ctx.get(`/v1/bibles?ids=${BIBLE}`);
+    expect(none.statusCode).toBe(200);
+    expect(none.json()).toEqual({ data: [] });
+    expect((await ctx.get(`/v1/bibles?ids=${NIV}&ids=${NLT}`)).statusCode).toBe(400);
+    expect(ctx.upstream.calls).toHaveLength(1);
+  });
+
+  it('answers 404 for any other Bible without calling API.Bible, admins included', async () => {
+    ctx = await makeApp(ALLOWED);
+    for (const url of [VERSE, `/v1/bibles/${BIBLE}`, `/v1/bibles/${BIBLE}/books`, `/v1/bibles/${BIBLE}/search?query=love`]) {
+      const res = await ctx.get(url);
+      expect(res.statusCode, url).toBe(404);
+      expect(res.json()).toEqual({ statusCode: 404, error: 'Not Found', message: 'Bible version not available' });
+    }
+    expect((await ctx.get(`/admin${VERSE}`, 'admin:root')).statusCode).toBe(404);
+    expect(ctx.upstream.calls).toEqual([]);
+  });
+
+  it('serves the allowed Bibles as before', async () => {
+    ctx = await makeApp(ALLOWED);
+    expect((await ctx.get(`/v1/bibles/${NIV}/passages/JHN.3.16?content-type=json`)).statusCode).toBe(200);
+    expect((await ctx.get(`/admin/v1/bibles/${NLT}/verses/GEN.1.1`, 'admin:root')).statusCode).toBe(200);
+    expect(ctx.upstream.calls).toHaveLength(2);
+  });
+
+  it('leaves audio Bibles alone', async () => {
+    ctx = await makeApp(ALLOWED);
+    expect((await ctx.get('/v1/audio-bibles?bibleId=whatever')).statusCode).toBe(200);
+  });
+
+  it('restricts nothing when unset', async () => {
+    ctx = await makeApp();
+    expect((await ctx.get(VERSE)).statusCode).toBe(200);
+    await ctx.get('/v1/bibles');
+    expect(ctx.upstream.calls.map((c) => c.url)).toEqual(['/v1/bibles/de4e12af7f28f599-02/verses/GEN.1.1', '/v1/bibles']);
+  });
+
+  it('shows the list in admin stats', async () => {
+    ctx = await makeApp(ALLOWED);
+    expect((await ctx.get('/admin/stats', 'admin:root')).json().allowedBibleIds).toEqual([NIV, NLT]);
+  });
+});
