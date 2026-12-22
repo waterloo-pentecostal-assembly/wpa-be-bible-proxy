@@ -20,7 +20,8 @@ const CSP = [
   "script-src 'self'",
   "style-src 'self'",
   "img-src 'self' data:",
-  "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com",
+  // Firebase Auth REST, and the admin project's sign-in code functions.
+  "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://*.cloudfunctions.net",
   "base-uri 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",

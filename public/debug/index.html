@@ -26,9 +26,16 @@
     <p class="hint">Only admins can use this console. Sign in with your <strong id="signin-project">Firebase</strong>
       account; its Firestore profile <code>users/{uid}</code> must have <code>is_admin: true</code>.</p>
     <form id="signin-form">
-      <label>Email address <input id="signin-email" type="email" autocomplete="email" placeholder="you@example.com" required></label>
-      <label>Password <input id="signin-password" type="password" autocomplete="current-password" required></label>
-      <button id="signin-go" type="submit">Sign in</button>
+      <label id="signin-email-row">Email address <input id="signin-email" type="email" autocomplete="email" placeholder="you@example.com" required></label>
+      <p id="signin-code-sent" class="hint hidden"></p>
+      <label id="signin-code-row" class="hidden">Code <input id="signin-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••"></label>
+      <label id="signin-password-row" class="hidden">Password <input id="signin-password" type="password" autocomplete="current-password"></label>
+      <button id="signin-go" type="submit">Email me a code</button>
+      <p class="small">
+        <button id="signin-resend" type="button" class="link hidden">Resend code</button>
+        <button id="signin-other-email" type="button" class="link hidden">Use a different email</button>
+        <button id="signin-mode" type="button" class="link">Use a password instead</button>
+      </p>
     </form>
 
     <p id="signin-unconfigured" class="error hidden">Sign-in isn't set up on this server: it has no Firebase web config

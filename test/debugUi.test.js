@@ -15,6 +15,7 @@ describe('debug console', () => {
     expect(page.headers['content-type']).toMatch(/^text\/html/);
     expect(page.headers['content-security-policy']).toContain("script-src 'self'");
     expect(page.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+    expect(page.headers['content-security-policy']).toContain('https://*.cloudfunctions.net');
     expect(page.headers['referrer-policy']).toBe('strict-origin');
     expect(page.body).toContain('/debug/app.js');
 

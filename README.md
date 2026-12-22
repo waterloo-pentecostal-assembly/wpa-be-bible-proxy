@@ -15,7 +15,7 @@ An authenticated caching proxy between the WPA BE apps (web and mobile) and [API
 - **Caching that saves quota.** Identical requests share one cache entry and one in-flight API.Bible call, so 1,000 users opening John 3:16 cost **one** call. Query strings are normalized, and unknown parameters are rejected so clients can't bypass the cache. Stale content is served if API.Bible is down or out of quota. ETag/304 saves mobile bandwidth.
 - **Audio files cached too.** The first request for an audio chapter downloads the file from API.Bible's expiring presigned link into storage (local disk or Firebase Storage). Responses then point `resourceUrl` at a signed link on the proxy, which supports byte ranges for seeking.
 - **Abuse protection.** Per-user limits per minute, with a stricter limit on cache misses (the only requests that use your API.Bible quota).
-- **Admin console.** `/debug/` is a browser console for wpa-be-app admins. It signs in the same way as wpa-be-admin.
+- **Admin console.** `/debug/` is a browser console for wpa-be-app admins. Like wpa-be-admin, it signs in with a 6-digit code emailed to admins (wpa-be-firebase `sendAdminSignInCode` / `verifyAdminSignInCode`, then Firebase `signInWithCustomToken`). "Use a password instead" stays until codes can be emailed in prod.
 - **Follows API.Bible's terms.** Content is never served more than 29 days after it was fetched (§11 requires ≤ 30), and an admin purge endpoint handles removal requests (§13.2: 24 h).
 
 ## Contents

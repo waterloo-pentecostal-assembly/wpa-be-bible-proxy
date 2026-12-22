@@ -105,3 +105,5 @@ table.history td:last-child { font-family: var(--mono); word-break: break-all; }
 .header-right { display: flex; gap: 8px; align-items: center; }
 #auth-mode-hint:empty { display: none; }
 td.ok, td.warn, td.err { border-color: var(--border); }
+.login button.link { background: none; border: 0; padding: 0 10px 0 0; color: inherit; text-decoration: underline; cursor: pointer; }
+.login button.link:disabled { opacity: .5; cursor: default; text-decoration: none; }

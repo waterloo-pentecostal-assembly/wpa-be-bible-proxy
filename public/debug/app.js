@@ -219,7 +219,8 @@ async function enterConsole() {
 
 /**
  * The admin project's Firebase web config, loaded from the server like wpa-be-admin's
- * /api/firebase-config (src/config/firebase-client-config.json). The user only types an email and password.
+ * /api/firebase-config (src/config/firebase-client-config.json). The user types an email, then the code
+ * emailed to admins (or a password, kept until codes can be emailed in prod).
  */
 let signInProject = null;
 
@@ -242,26 +243,96 @@ function signInError(message) {
   return message;
 }
 
+// Sign-in step: 'email' (ask for a code), 'code' (enter it) or 'password'
+// (kept until codes can be emailed in prod).
+let signInStep = 'email';
+let resendTimer = null;
+
+function setSignInStep(step) {
+  signInStep = step;
+  const email = $('#signin-email').value.trim();
+  $('#signin-email-row').classList.toggle('hidden', step === 'code');
+  $('#signin-code-row').classList.toggle('hidden', step !== 'code');
+  $('#signin-password-row').classList.toggle('hidden', step !== 'password');
+  $('#signin-code-sent').classList.toggle('hidden', step !== 'code');
+  $('#signin-code-sent').textContent =
+    `If ${email} is an admin account, we sent it a 6-digit code. It expires in 10 minutes. Can't find it? Check your spam folder.`;
+  $('#signin-resend').classList.toggle('hidden', step !== 'code');
+  $('#signin-other-email').classList.toggle('hidden', step !== 'code');
+  $('#signin-mode').textContent = step === 'password' ? 'Email me a code instead' : 'Use a password instead';
+  $('#signin-go').textContent = step === 'email' ? 'Email me a code' : 'Sign in';
+  $('#signin-code').value = '';
+  $('#signin-password').value = '';
+  if (step === 'code') $('#signin-code').focus();
+}
+
+function startResendCountdown(seconds = 60) {
+  clearInterval(resendTimer);
+  const button = $('#signin-resend');
+  const tick = () => {
+    button.disabled = seconds > 0;
+    button.textContent = seconds > 0 ? `Resend code in ${seconds}s` : 'Resend code';
+    if (seconds-- <= 0) clearInterval(resendTimer);
+  };
+  tick();
+  resendTimer = setInterval(tick, 1000);
+}
+
+/** Calls one of the admin project's sign-in functions (Firebase callable protocol). */
+async function callAdminFunction(project, name, data) {
+  const res = await fetch(`https://us-central1-${encodeURIComponent(project.projectId)}.cloudfunctions.net/${name}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ data }),
+  });
+  const json = await res.json().catch(() => ({}));
+  // The functions' messages are written for people.
+  if (!res.ok || json.error) throw new Error(json.error?.message || `HTTP ${res.status}`);
+  return json.result;
+}
+
+async function requestCode(project, email) {
+  await callAdminFunction(project, 'sendAdminSignInCode', { email });
+  setSignInStep('code');
+  startResendCountdown();
+}
+
 async function signIn(e) {
-  e.preventDefault();
+  e?.preventDefault();
   const project = signInProject;
   const email = $('#signin-email').value.trim();
-  const password = $('#signin-password').value;
   if (!project) throw new Error('Sign-in is not configured on this server');
-  if (!email || !password) throw new Error('Email and password are required');
+  if (!email) throw new Error('Email is required');
   localStorage.setItem('bp.email', email);
+  $('#login-error').classList.add('hidden');
   let json;
   try {
-    json = await firebaseRest(
-      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(project.apiKey)}`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true }) },
-    );
+    if (signInStep === 'email') return await requestCode(project, email);
+    if (signInStep === 'code') {
+      const code = $('#signin-code').value.replace(/\D/g, '');
+      if (code.length !== 6) throw new Error('Enter the 6-digit code.');
+      const { token } = await callAdminFunction(project, 'verifyAdminSignInCode', { email, code });
+      json = await firebaseRest(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${encodeURIComponent(project.apiKey)}`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, returnSecureToken: true }) },
+      );
+    } else {
+      const password = $('#signin-password').value;
+      if (!password) throw new Error('Password is required');
+      json = await firebaseRest(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(project.apiKey)}`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true }) },
+      );
+    }
   } catch (err) {
-    return showLogin(`Failed to log in: ${signInError(err.message)}`);
-  } finally {
+    $('#signin-code').value = '';
     $('#signin-password').value = '';
+    $('#login-error').textContent = `Failed to log in: ${signInError(err.message)}`;
+    $('#login-error').classList.remove('hidden');
+    return;
   }
   setSession(json.idToken, json.refreshToken, project.apiKey);
+  setSignInStep('email');
   await enterConsole();
 }
 
@@ -282,6 +353,19 @@ async function initLogin() {
   }
   $('#signin-email').value = localStorage.getItem('bp.email') || '';
   $('#signin-form').addEventListener('submit', busy($('#signin-go'), signIn));
+  // Six digits sign in by themselves.
+  $('#signin-code').addEventListener('input', (e) => {
+    e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6);
+    if (e.target.value.length === 6) $('#signin-form').requestSubmit();
+  });
+  $('#signin-resend').addEventListener(
+    'click',
+    busy($('#signin-resend'), async () => {
+      if (signInProject) await requestCode(signInProject, $('#signin-email').value.trim());
+    }),
+  );
+  $('#signin-other-email').addEventListener('click', () => setSignInStep('email'));
+  $('#signin-mode').addEventListener('click', () => setSignInStep(signInStep === 'password' ? 'email' : 'password'));
   $('#token-use').addEventListener(
     'click',
     busy($('#token-use'), async () => {
